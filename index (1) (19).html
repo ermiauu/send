@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://api.github.com https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ارسال فایل</title>
+<style>
+body{font-family:Tahoma,sans-serif;background:#f3f4f6;color:#111;margin:0;padding:16px}
+main{max-width:400px;margin:40px auto;background:#fff;padding:20px;border-radius:12px}
+input,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0;font:inherit;border:1px solid #ccc;border-radius:8px}
+button{background:#2563eb;color:#fff;border:0}
+button:disabled{opacity:.5}
+</style>
+</head>
+<body>
+<main>
+<form id="up">
+  <h3>آپلود عکس، ویدیو و PDF (مجموعاً تا ۵۰۰ مگابایت)</h3>
+  <label>🖼️ عکس یا PDF<input type="file" id="photos" accept="image/*,application/pdf,.pdf" multiple></label>
+  <label><input type="checkbox" id="small" checked style="width:auto"> کم‌حجم کردن عکس‌ها (آپلود سریع‌تر، کیفیت کمی کمتر)</label><br>
+  <label>🎬 ویدیو<input type="file" id="videos" accept="video/*" multiple></label>
+  <label>📦 فایل فشرده (ZIP, RAR, 7z)<input type="file" id="zips" accept=".zip,.rar,.7z" multiple></label>
+  <input type="text" id="upass" dir="ltr" placeholder="رمز دانلود (حداقل ۱۶ کاراکتر)" minlength="16" autocomplete="off" required>
+  <input id="repo" dir="ltr" placeholder="username/repo" required>
+  <input type="password" id="token" dir="ltr" placeholder="GitHub token" required>
+  <input type="password" id="rtoken" dir="ltr" placeholder="توکن امتیاز (فقط دسترسی Issues)">
+  <button>آپلود و ساخت لینک</button>
+  <button type="button" id="forget" style="background:#6b7280">پاک کردن توکن‌های ذخیره‌شده</button>
+  <input id="link" dir="ltr" readonly hidden onclick="this.select()">
+  <button type="button" id="share" hidden>انتشار لینک</button>
+</form>
+<p id="msg"></p>
+<section>
+  <h3>⭐ امتیاز گیرنده‌ها</h3>
+  <div id="ratings"></div>
+  <button type="button" id="refresh">تازه‌سازی امتیازها</button>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('msg').textContent = t;
+if (location.hostname.endsWith('.github.io'))
+  $('repo').value = location.hostname.split('.')[0] + '/' + (location.pathname.split('/')[1] || location.hostname);
+
+try { $("token").value = localStorage.token || ""; $("repo").value ||= localStorage.repo || ""; } catch {}
+// کلید خصوصی برای خواندن نظرها، فقط در مرورگر شما
+let ckey = '';
+try { ckey = localStorage.ckey || ''; } catch {}
+if (!ckey) { ckey = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))); try { localStorage.ckey = ckey; } catch {} }
+// رمز تصادفی قوی (حدود ۱۰۰ بیت)
+const strong = () => [...crypto.getRandomValues(new Uint8Array(20))].map(b => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("");
+$("upass").value = strong();
+async function key(pass, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:600000, hash:'SHA-256'},
+    base, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+}
+const base64 = blob => new Promise((ok, no) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result.split(',')[1]);
+  r.onerror = no;
+  r.readAsDataURL(blob);
+});
+
+const CHUNK = 2 * 1024 * 1024, MAX = 500 * 1024 * 1024;
+const rand = n => crypto.getRandomValues(new Uint8Array(n));
+const gcm = (iv, i) => ({name:'AES-GCM', iv, additionalData:new TextEncoder().encode(String(i))});
+async function seal(k, i, data) {
+  const iv = rand(12);
+  return new Blob([iv, await crypto.subtle.encrypt(gcm(iv, i), k, data)]);
+}
+
+$('share').onclick = async () => {
+  const url = $('link').value;
+  try {
+    if (navigator.share) await navigator.share({title:'دانلود فایل', url});
+    else { await navigator.clipboard.writeText(url); say('لینک کپی شد.'); }
+  } catch (err) { if (err.name !== 'AbortError') say('لینک را دستی کپی کنید.'); }
+};
+
+// XHR برای نمایش درصد پیشرفت
+const send = (url, body, onp) => new Promise(ok => {
+  const x = new XMLHttpRequest();
+  x.open('PUT', url);
+  x.setRequestHeader('Authorization', 'Bearer ' + $('token').value.trim());
+  let timer;
+  const watch = () => { clearTimeout(timer); timer = setTimeout(() => x.abort(), 60000); };
+  x.upload.onprogress = e => { watch(); e.lengthComputable && onp(e.loaded / e.total); };
+  x.onloadend = () => { clearTimeout(timer); ok(x.status || 'network'); };
+  watch();
+  x.send(body);
+});
+async function put(repo, path, blob, onp = () => {}) {
+  const body = JSON.stringify({message:'upload', content: await base64(blob)});
+  for (let t = 1; ; t++) {
+    const status = await send(`https://api.github.com/repos/${repo}/contents/files/${path}`, body, onp);
+    if (status === 200 || status === 201) return;
+    if (t === 6 || status === 401 || status === 403 || status === 404) throw new Error(status);
+    say(`اینترنت قطع و وصل شد، تلاش دوباره (${t} از ۵)...`);
+    await new Promise(r => setTimeout(r, 3000 * t));
+  }
+}
+
+// کوچک کردن عکس تا حداکثر ۲۵۶۰ پیکسل؛ اگر نشد همان فایل اصلی می‌ماند
+async function shrink(f) {
+  if (!/^image\/(jpeg|png|webp|heic)$/.test(f.type)) return f;
+  try {
+    const img = await createImageBitmap(f);
+    const r = Math.min(1, 2560 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width * r); c.height = Math.round(img.height * r);
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    const b = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.85));
+    return b && b.size < f.size ? new File([b], f.name.replace(/\.\w+$/, '') + '.jpg', {type:'image/jpeg'}) : f;
+  } catch { return f; }
+}
+
+$('up').onsubmit = async e => {
+  e.preventDefault();
+  let files = [...$('photos').files, ...$('videos').files, ...$('zips').files];
+  const repo = $('repo').value.trim(), btn = e.submitter;
+  if (!files.length) return say('اول یک فایل انتخاب کنید.');
+  btn.disabled = true;
+  if ($('small').checked) { say('در حال کم‌حجم کردن عکس‌ها...'); files = await Promise.all(files.map(shrink)); }
+  btn.disabled = false;
+  if (files.reduce((t, f) => t + f.size, 0) > MAX) return say('مجموع فایل‌ها بیشتر از ۵۰۰ مگابایت است.');
+  const rtoken = $('rtoken').value.trim();
+  if (rtoken && rtoken === $('token').value.trim()) return say('توکن امتیاز باید جدا از توکن آپلود باشد.');
+  const rate = rtoken ? {repo, token:rtoken, ckey} : null;
+  try { localStorage.rtoken = rtoken; localStorage.token = $('token').value.trim(); localStorage.repo = repo; } catch {}
+  btn.disabled = true; $('link').hidden = $('share').hidden = true;
+  try {
+    const salt = rand(16), k = await key($('upass').value, salt);
+    const id = [...rand(16)].map(b => b.toString(16).padStart(2, '0')).join('');
+    const total = files.reduce((t, f) => t + Math.ceil(f.size / CHUNK), 0);
+    const list = [];
+    let part = 0;
+    for (const file of files) {
+      const n = Math.ceil(file.size / CHUNK);
+      list.push({name:file.name, start:part, n});
+      for (let i = 0; i < n; i++, part++) {
+        const show = x => say(`در حال آپلود: ${Math.floor((part + x) / total * 100)}٪ (تکه ${part + 1} از ${total}) - صفحه را نبندید.`);
+        show(0);
+        await put(repo, `${id}.${part}`, await seal(k, part, await file.slice(i * CHUNK, (i + 1) * CHUNK).arrayBuffer()), show);
+      }
+    }
+    const info = new TextEncoder().encode(JSON.stringify({files:list, id:id.slice(0, 6), rate}));
+    await put(repo, id, new Blob([salt, await seal(k, 'info', info)]));
+    $('link').value = new URL('download.html', location.href).href + '?r=' + encodeURIComponent(repo) + '&f=' + id;
+    $('link').hidden = $('share').hidden = false; say('لینک آماده است. کپی کنید.');
+  } catch (err) { say('آپلود ناموفق بود (' + err.message + '). نام مخزن و توکن را بررسی کنید.'); }
+  btn.disabled = false;
+};
+
+
+// امتیازها
+try { $('rtoken').value = localStorage.rtoken || ''; } catch {}
+const show = t => $('ratings').replaceChildren(...t.map(x => Object.assign(document.createElement('p'), {textContent:x})));
+async function loadRatings() {
+  const repo = $('repo').value.trim();
+  if (!repo) return show(['نام مخزن را وارد کنید.']);
+  try {
+    const t = $('rtoken').value.trim();
+    const res = await fetch(`https://api.github.com/repos/${repo}/issues?state=all&per_page=100`,
+      {cache:'no-store', headers:t ? {Authorization:'Bearer ' + t} : {}});
+    if (!res.ok) throw new Error(res.status);
+    const owner = repo.split('/')[0].toLowerCase();
+    const ck = await crypto.subtle.importKey('raw', Uint8Array.from(atob(ckey), c => c.charCodeAt(0)), 'AES-GCM', false, ['decrypt']);
+    const read = async body => {
+      if (!body) return '';
+      try {
+        const d = Uint8Array.from(atob(body), c => c.charCodeAt(0));
+        return new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM', iv:d.slice(0, 12)}, ck, d.slice(12)));
+      } catch { return '(نظر خوانده نشد)'; }
+    };
+    const list = (await Promise.all((await res.json()).map(async i => {
+      const r = /^rating ([0-5]) [a-f0-9]{6}$/.exec(i.title);
+      if (!r || i.user.login.toLowerCase() !== owner) return [];
+      const text = await read(i.body);
+      const head = +r[1] ? '★'.repeat(+r[1]) + '☆'.repeat(5 - r[1]) + ` (${r[1]} از ۵)` : '💬';
+      return [head + (text ? ' « ' + text + ' » ' : ' ') + new Date(i.created_at).toLocaleString('fa-IR')];
+    }))).flat();
+    show(list.length ? list : ['هنوز امتیازی نرسیده است.']);
+  } catch (err) { show(['دریافت امتیازها ممکن نشد (' + err.message + ').']); }
+}
+$('refresh').onclick = loadRatings;
+$('forget').onclick = () => {
+  try { localStorage.removeItem('token'); localStorage.removeItem('rtoken'); } catch {}
+  $('token').value = $('rtoken').value = '';
+  say('توکن‌ها پاک شدند.');
+};
+loadRatings();
+</script>
+</body>
+</html>
